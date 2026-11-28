@@ -1,226 +1,79 @@
-# LOGIC2 Usage Guide
+# LOGIC2 v12
+
+Cluster-level C2 traffic detection with dual-view spatiotemporal modeling.
 
 ## Overview
 
-LOGIC2 is a multi-protocol (TLS, HTTP, TCP) malware traffic detection system. This toolkit contains three core scripts for standard training and evaluation, Leave-One-Family-Out (LOFO) cross-family generalization testing, and few-shot learning experiments, respectively.
+LOGIC2 detects command-and-control (C2) traffic at the **flow-cluster** level. One CSV file is one flow cluster (a bag of flows). The model performs multiple-instance learning (MIL) over flow instances, and jointly learns two complementary views of each cluster: a **temporal view** of the flow sequence and a **structural view** of the flow-relation graph. A 66-dimensional cluster behavioral feature vector is also fed in as context.
 
-**Download link for the MTA-C2 dataset**: `MTA-C2.zip`
+- **Temporal view (sequence branch)**: 1D CNN + sinusoidal positional encoding + Transformer + mean/max pooling, capturing the ordering and burst patterns of the logical flow sequence.
+- **Structural view (graph branch)**: GATv2 over the flow-relation graph, with self-loops so single-flow clusters still propagate information.
+- **Cluster context**: 66 behavioral statistics (direction, payload, timing, flow structure only; no ports, protocols, or filenames) to avoid metadata shortcuts.
+- **Small-cluster branch (v12)**: an auxiliary MLP for clusters with `<= k` flows, with its own group-supervised loss. Its fusion weight is tuned on the validation set, never on the test set.
 
-------
+`run_logic2_v12.py` reproduces the v12 experiments (single split or K-fold cross-validation), including validation-set Platt calibration, threshold sweep, and session-weighted metrics.
 
-## Script 1: 2.logic2-multi.py
+## Requirements
 
-### Functions
+- Python 3.8+
+- `torch`, `torch-geometric` (PyG), `scikit-learn`, `numpy`, `pandas`
 
-Standard training and evaluation script, supporting multi-protocol joint detection.
-
-### Data Filtering Modes
-
-- `multi_only`: Retain only multi-flow clusters (flow count > 1)
-- `multi_and_long_single`: Retain multi-flow clusters + long single flows
-- `all`: Retain all flow clusters
-
-### Usage
-
-bash
-
-
-
-
-```
-python 2.logic2-multi.py --c2-data <C2 data path> --benign-data <benign data path> [options]
+```bash
+pip install torch torch-geometric scikit-learn numpy pandas
 ```
 
-### Parameter Description
+On some Windows setups, `numpy` and `pandas` must be imported before `torch_geometric` to avoid a `WinError 6714` during import; the script already does this, please keep it.
 
+## Data format
 
+Provide two directories, one for C2 clusters and one for benign clusters. Each directory contains one CSV per flow cluster (subdirectories are scanned recursively). Required columns:
 
+`Source IP`, `Destination IP`, `Destination Port`, `Session ID`, `Length`, `Timestamp`, `Session Duration`
 
-|       Parameter        | Type  |  Default   |                   Description                   |
-| :--------------------: | :---: | :--------: | :---------------------------------------------: |
-|      `--c2-data`       |  str  |  Required  |            File path of C2 datasets             |
-|    `--benign-data`     |  str  |  Required  |          File path of benign datasets           |
-|     `--val-split`      | float |    0.2     |          Proportion of validation set           |
-|        `--seed`        |  int  |     42     |         Random seed for reproducibility         |
-|        `--mode`        |  str  |    eval    |           Running mode: train / eval            |
-|       `--epochs`       |  int  |     20     |               Fine-tuning epochs                |
-|   `--warmup-epochs`    |  int  |     5      |             Warm-up training epochs             |
-|     `--batch-size`     |  int  |     16     |                   Batch size                    |
-|         `--lr`         | float |    1e-4    |                  Learning rate                  |
-|    `--filter-mode`     |  str  | multi_only |               Data filtering mode               |
-| `--benign-sample-size` |  int  |    None    | Quantity limit of benign samples (per protocol) |
+The protocol label is inferred from the filename suffix (`_http.csv`, `_tcp.csv`, `_tls1.0.csv`, ...). By default each CSV is truncated to at most 50 sessions and each session to at most 100 records (`--max-session`, `--max-records`). Parsed clusters are cached under `--cache-dir` to speed up repeated runs; use `--no-cache` to disable.
 
-### Examples
+## Quick start
 
-**Evaluation only (with pre-trained model):**
+The default paths in the script point to the author's local machine. Override them for your own data:
 
-bash
-
-
-
-
-```
-python 2.logic2-multi.py --c2-data ./MTA-C2 --benign-data ./CTU-CSV --mode eval
+```bash
+python run_logic2_v12.py \
+  --c2 /path/to/CSV_MTA_clusters \
+  --benign /path/to/CSV_Stratosphere_clusters/2017-04-18 \
+  --outdir ./results
 ```
 
-**Training + Evaluation:**
+K-fold cross-validation (5 folds, stratified):
 
-bash
-
-
-
-```
-python 2.logic2-multi.py --c2-data ./MTA-C2 --benign-data ./CTU-CSV --mode train --epochs 20
+```bash
+python run_logic2_v12.py --c2 ... --benign ... --outdir ./results --cv 5
 ```
 
-------
+A held-out benign day can be appended to the test set only (for cross-day generalization) with `--benign-extra /path/to/another_benign_dir`.
 
-## Script 2: 2.logic2-multi-lofo.py
+## Key arguments
 
-### Functions
+| Argument                         | Default                | Description                                                  |
+| -------------------------------- | ---------------------- | ------------------------------------------------------------ |
+| `--c2`, `--benign`               | (author's local paths) | C2 / benign cluster directories                              |
+| `--outdir`                       | (author's local path)  | Directory for JSON results                                   |
+| `--cache-dir`                    | (author's local path)  | Parsed-cluster cache directory                               |
+| `--max-session`, `--max-records` | 50, 100                | Per-CSV / per-session truncation                             |
+| `--pool`                         | `mean`                 | MIL pooling: `mean`, `max`, `topk`, `attention`, `lse`, `noisy_or` |
+| `--cv`                           | 0                      | `0` = single split; `>1` = K-fold stratified CV              |
+| `--calib`                        | `platt`                | Validation-set Platt scaling (`none` to disable)             |
+| `--expert-k`                     | 2                      | Threshold `k` for the small-cluster branch (`<= k` flows)    |
+| `--no-expert`                    | off                    | Disable the small-cluster branch (falls back to v11)         |
+| `--epochs`, `--batch`, `--lr`    | 80, 32, 1e-3           | Training hyperparameters                                     |
+| `--seed`                         | 42                     | Random seed                                                  |
 
-Leave-One-Family-Out (LOFO) cross-validation, designed to evaluate the cross-family generalization capability of the model.
+Run `python run_logic2_v12.py --help` for the full list.
 
-### Core Principle
+## Output
 
-Leave one malware family as the test set in each round, train the model with all remaining families, so as to validate the detection performance against unknown malware families.
+- `v12_summary*.json`: configuration, validation AUC/F1, test metrics at the tuned threshold and at 0.5, session-weighted metrics, and the small-cluster branch fusion weight.
+- `v12_cluster_preds*.json`: per-cluster label, probability, and prediction (single-split mode only).
 
-### Usage
+## Notes
 
-bash
-
-
-
-
-
-
-```
-python 2.logic2-multi-lofo.py --c2-data <C2 data path> --benign-data <benign data path> [options]
-```
-
-### Parameter Description
-
-
-
-|     Parameter     | Type |       Default        |                         Description                         |
-| :---------------: | :--: | :------------------: | :---------------------------------------------------------: |
-|    `--c2-data`    | str  |      ./MTA-csv       | C2 dataset path (containing subfolders of malware families) |
-|  `--benign-data`  | str  |      ./CTU-csv       |                     Benign dataset path                     |
-|  `--output-dir`   | str  | ./lofo_multi_results |          Output directory for experimental results          |
-| `--skip-families` | str  |          ""          |         Skipped malware families (comma-separated)          |
-|  `--filter-mode`  | str  |      multi_only      |                     Data filtering mode                     |
-
-### Example
-
-bash
-
-
-
-
-
-
-```
-python 2.logic2-multi-lofo.py --c2-data ./MTA-C2 --benign-data ./CTU-CSV --output-dir ./lofo_results
-```
-
-------
-
-## Script 3: 2.logic2-multi-fewshot.py
-
-### Functions
-
-Few-shot learning experiment script, used to evaluate detection performance with extremely limited labeled data.
-
-### K-shot Settings
-
-- K ∈ {1, 3, 5, 10}
-- Exactly K flow clusters are randomly sampled from each qualified C2 family
-
-### Usage
-
-bash
-
-
-
-```
-python 2.logic2-multi-fewshot.py --c2-data <C2 data path> --benign-data <benign data path> [options]
-```
-
-### Parameter Description
-
-
-
-|       Parameter        | Type |      Default      |                Description                |
-| :--------------------: | :--: | :---------------: | :---------------------------------------: |
-|      `--c2-data`       | str  |     ./MTA-csv     |              C2 dataset path              |
-|    `--benign-data`     | str  |     ./CTU-csv     |            Benign dataset path            |
-|       `--k-shot`       | int  |         5         |          K-shot value (1/3/5/10)          |
-| `--benign-sample-size` | int  |        500        |     Quantity limit of benign samples      |
-|     `--output-dir`     | str  | ./fewshot_results | Output directory for experimental results |
-|    `--filter-mode`     | str  |    multi_only     |            Data filtering mode            |
-|      `--protocol`      | str  |        ALL        |  Target protocol: ALL / TLS / HTTP / TCP  |
-|      `--verbose`       | bool |       False       |      Enable detailed evaluation logs      |
-
-### Examples
-
-**5-shot Experiment:**
-
-bash
-
-
-
-
-```
-python 2.logic2-multi-fewshot.py --c2-data ./MTA-C2 --benign-data ./CTU-CSV --k-shot 5
-```
-
-**1-shot Experiment:**
-
-bash
-
-
-
-运行
-
-
-
-
-
-
-
-```
-python 2.logic2-multi-fewshot.py --c2-data ./MTA-C2 --benign-data ./CTU-CSV --k-shot 1
-```
-
-**TLS-only Test:**
-
-bash
-
-
-
-
-```
-python 2.logic2-multi-fewshot.py --c2-data ./MTA-C2 --benign-data ./CTU-CSV --k-shot 5 --protocol TLS
-```
-
-------
-
-## Data Preprocessing Tools
-
-Relevant preprocessing scripts are named in the format of `1.x.xxxx.py`.
-
-------
-
-## Evaluation Metrics Explanation
-
-All three scripts output the following evaluation metrics:
-
-
-|  Metric   |     Description      |
-| :-------: | :------------------: |
-| Accuracy  |   Overall Accuracy   |
-| Precision |    Precision Rate    |
-|  Recall   |     Recall Rate      |
-| F1-Score  |       F1 Score       |
-|    FPR    | False Positive Rate  |
-|  ROC-AUC  | Area Under ROC Curve |
+All metrics are computed at the **cluster** level (one CSV = one sample). The test set is never used for threshold tuning or branch fusion; those are fit on the validation split only.
